@@ -91,7 +91,31 @@ Run `mvn verify` once before finishing the task.
 Built to be read by an agent: no colours when there is no terminal, no progress bars, at most 40 lines.
 
 - Up to 10 failures, each with at most 5 stack frames, only from project classes.
+- The 40-line limit wins. The summary (first line) and the `log:` line (last) always show; whole
+  failures fill the space between them, and the rest are counted in `... and N more failures (see log)`.
+  A failure is never cut in half.
 - The full log is always in `.jloop/last.log`.
+- Compilation errors come straight from `javac`, in English whatever your locale:
+
+  ```text
+  COMPILE ERROR 1 error in main sources (1.8s)
+  src/main/java/com/example/loans/Money.java:21: error: cannot find symbol
+          return of(amount.add(other.amnt));
+                                    ^
+    symbol:   variable amnt
+    location: variable other of type Money
+  log: .jloop/last.log
+  ```
+
+- If the test JVM dies (a crash, a test calling `System.exit`), the run is an error (exit code 3),
+  never a pass:
+
+  ```text
+  ERROR the test JVM exited with code 1 before the tests finished (5.6s)
+    it was running OnShutdownTest.stopsTheJvm
+    finished before that: 12 passed, 1 skipped
+  log: .jloop/last.log
+  ```
 - Nothing affected: `OK 0 affected tests. Nothing was verified beyond compilation.`
 - Falling back to Maven: `FALLBACK mvn test: pom.xml changed`, then the same summary built from
   `target/surefire-reports/*.xml`.
@@ -120,9 +144,11 @@ Built to be read by an agent: no colours when there is no terminal, no progress 
    - Inner classes (`Foo$Bar`) belong to `Foo`.
    - Old and new graphs are merged, so deleted classes are not lost.
 4. **Add what failed last time.** Tests that failed in the previous run are rerun until they pass.
-5. **Run in a fresh JVM.** A small embedded Java runner drives the JUnit Platform Launcher and
-   writes results to a JSON file. If the JVM dies before the file is complete, that is an error,
-   never a pass.
+5. **Run in a fresh JVM.** A small Java runner drives the JUnit Platform Launcher and writes
+   one JSON event per line to a file. If the JVM dies before the last line, that is an error,
+   never a pass. The runner ships inside the jloop binary as source code: `jloop init` compiles
+   it with your own `javac` against your project's JUnit Platform version, and recompiles it when
+   either changes.
 
 Tests that load a Spring context run on any change to `src/main`.
 
@@ -145,7 +171,7 @@ to always use Maven.
 
 ## Roadmap
 
-- [ ] **Phase 1, run without Maven:** `init` and `test --all` on a sample project with JUnit and Lombok
+- [x] **Phase 1, run without Maven:** `init` and `test --all` on a sample project with JUnit and Lombok
 - [ ] **Phase 2, pick the tests:** class-file reader, dependency graph, `jloop test`, `jloop why`
 - [ ] **Phase 3, prove it:** zero false greens under mutation testing on two real projects,
       timings in `BENCHMARK.md`
@@ -158,7 +184,21 @@ to always use Maven.
 cargo build --release
 ```
 
-Requires a recent stable Rust toolchain, a JDK 17+ and Maven (or a project with `./mvnw`).
+Building needs only a recent stable Rust toolchain. Using jloop needs a JDK 17+ and Maven (or a
+project with `./mvnw`), the same ones your project already builds with.
+
+The end-to-end tests run Maven and `javac` on `tests/fixtures/sample`, so they need a JDK and Maven
+too. `dev/setup-tools.sh` downloads a Temurin JDK and Maven into `~/.local/share/jloop-dev`
+(checksums verified, nothing installed system-wide) and `dev/env.sh` puts them on the `PATH` of the
+current shell:
+
+```sh
+./dev/setup-tools.sh
+. dev/env.sh
+cargo test
+```
+
+Set `JLOOP_SKIP_JAVA_TESTS=1` to run only the Rust unit tests.
 
 ## License
 

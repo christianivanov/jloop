@@ -62,6 +62,9 @@ log: .jloop/last.log
 ```
 
 - Como máximo 10 fallos, con 5 líneas de traza por fallo y solo de clases del proyecto.
+- Manda el límite de 40 líneas. La primera línea (resumen) y la última (`log:`) se muestran siempre.
+  Entre ellas van fallos completos mientras quepan; si sobran, se cierra con
+  `... and N more failures (see log)`. Nunca se corta un fallo a medias. (Decisión C1.)
 - El registro completo siempre queda en `.jloop/last.log`.
 - Si no hay tests afectados: `OK 0 affected tests. Nothing was verified beyond compilation.`
 - Si se recurre a Maven: `FALLBACK mvn test: pom.xml changed`, y después el mismo resumen leyendo `target/surefire-reports/*.xml`.
@@ -71,9 +74,13 @@ log: .jloop/last.log
 ### 5.1 `jloop init`
 
 1. Comprueba que el proyecto entra en el alcance.
-2. Ejecuta `mvn test` (usa `./mvnw` si existe). Si falla, avisa y se detiene: hace falta partir de verde.
+2. Ejecuta `mvn -X clean test` (usa `./mvnw` si existe). Si falla, avisa y se detiene: hace falta partir de verde.
+   El `clean` obliga a Maven a recompilar: si no compila nada, `-X` no muestra las opciones de `javac`.
 3. Obtiene el classpath con `mvn dependency:build-classpath`.
-4. Lee de `mvn help:effective-pom` la configuración del compilador: versión, `-parameters`, argumentos y rutas de procesadores de anotaciones. También la de Surefire.
+4. Lee de la salida de `-X` las opciones exactas que Maven pasa a `javac` en cada ejecución (`default-compile`
+   y `default-testCompile`): versión, `-parameters`, argumentos y rutas de procesadores de anotaciones, además del
+   classpath y las carpetas de fuentes. De `mvn help:effective-pom` lee la configuración de Surefire y la que
+   sirve para saber si el proyecto entra en el alcance. (Decisión C2.)
 5. Si hay configuración que no sabe reproducir (por ejemplo `argLine`, variables de entorno o filtros de tests), la lista y marca el proyecto para usar siempre Maven.
 6. Copia de `target/` a `.jloop/` los recursos ya procesados (todo lo que no sea `.class`).
 7. Compila con jloop, ejecuta todos los tests y guarda el estado inicial.
@@ -113,8 +120,12 @@ Un grafo de dependencias entre las clases del proyecto, sacado de los `.class` c
 ### 5.4 Ejecución de los tests
 
 - Un pequeño programa Java, el `runner`, recibe la lista de clases, las lanza con la JUnit Platform Launcher API y escribe el resultado en un archivo JSON. No uses la salida estándar para eso: los tests también escriben ahí.
-- El `.jar` del runner va incrustado en el binario de Rust con `include_bytes!`.
-- La versión de `junit-platform-launcher` debe coincidir con la de `junit-platform-engine` del proyecto. Se descarga con Maven durante `init`.
+- El runner va dentro del binario de Rust como **código fuente** (`include_str!`). `jloop init` lo compila con
+  el `javac` del usuario contra el `junit-platform-launcher` del proyecto y lo deja en `.jloop/runner/`. Si
+  cambia el JDK, la versión de JUnit o el propio código del runner, se recompila. Construir jloop no exige
+  tener un JDK. (Decisión C3.)
+- La versión de `junit-platform-launcher` debe coincidir con la de `junit-platform-engine` del proyecto. Si no
+  está ya en el classpath de tests, se descarga con Maven durante `init`.
 - Si la JVM muere sin escribir el JSON completo, es un error (código 3), nunca un verde.
 - El directorio de trabajo es la raíz del proyecto, igual que en Surefire.
 
@@ -142,7 +153,7 @@ jloop/
 │   ├── run.rs           lanza el runner y lee el JSON
 │   ├── state.rs         .jloop/, hashes y bloqueo
 │   └── report.rs        salida corta
-├── runner/              programa Java del runner
+├── runner/              código fuente Java del runner (se compila en `init`)
 └── tests/
     └── fixtures/        proyectos Maven pequeños
 ```

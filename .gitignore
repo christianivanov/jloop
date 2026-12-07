@@ -26,5 +26,8 @@ replay_pid*
 # Rust build output
 /target/
 
+# Maven output of the test fixtures (the tests work on copies, but just in case)
+tests/fixtures/**/target/
+
 # jloop state
 .jloop/
