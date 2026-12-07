@@ -1,7 +1,7 @@
 //! Everything jloop keeps in `.jloop/`: paths, the lock, the configuration read from Maven during
 //! `init`, the state of the last run and the fingerprints used to notice changes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,11 +10,12 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
+use crate::graph::{Graph, Reason};
 use crate::{NAME, exit};
 
 /// Bump when the layout of config.json or state.json changes: an old `.jloop/` then asks for a new
 /// `init` instead of being misread.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// Paths inside `.jloop/`. Nothing outside this folder is ever written, except the `.gitignore`,
 /// CLAUDE.md and AGENTS.md updates done by `init`.
@@ -38,6 +39,9 @@ impl Paths {
     }
     pub fn state(&self) -> PathBuf {
         self.dir.join("state.json")
+    }
+    pub fn last_run(&self) -> PathBuf {
+        self.dir.join("last-run.json")
     }
     pub fn last_log(&self) -> PathBuf {
         self.dir.join("last.log")
@@ -109,9 +113,12 @@ pub fn lock(paths: &Paths) -> Result<Lock> {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
             eprintln!("waiting for another {NAME} command in this project to finish...");
-            file.lock().context("cannot lock .jloop/lock")?;
+            file.lock()
+                .with_context(|| format!("cannot lock .{NAME}/lock"))?;
         }
-        Err(TryLockError::Error(e)) => return Err(e).context("cannot lock .jloop/lock"),
+        Err(TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("cannot lock .{NAME}/lock"));
+        }
     }
     Ok(Lock { _file: file })
 }
@@ -143,30 +150,42 @@ pub struct Config {
     pub launcher: Option<PathBuf>,
     pub junit_platform_version: String,
     pub resource_dirs: Vec<PathBuf>,
+    /// Maven's own output folders (`target/classes`, `target/test-classes`), read by the fallback.
+    pub maven_main_out: PathBuf,
+    pub maven_test_out: PathBuf,
+    /// Where Surefire writes its XML reports.
+    pub reports_dir: PathBuf,
     /// Reasons why only Maven can run this project's tests faithfully. Empty when jloop can.
     pub maven_only: Vec<String>,
     /// Fingerprints of pom.xml, .mvn/ and the resources at `init` time.
     pub inputs: BTreeMap<String, String>,
 }
 
-/// The outcome of the last finished run.
+/// The baseline: what the code looked like after the last finished run.
 #[derive(Serialize, Deserialize, Debug, Default)]
 pub struct State {
     pub format: u32,
-    /// blake3 of every compiled class, by path relative to its output folder. Used in phase 2.
+    /// blake3 of every compiled class, by `main/` or `test/` plus its path in the output folder.
     pub classes: BTreeMap<String, String>,
+    /// The dependency graph of those classes.
+    pub graph: Graph,
+    /// Top-level classes compiled from src/main.
+    pub main_nodes: BTreeSet<String>,
     /// Test classes that failed last time: they run again until they pass.
-    pub pending: Vec<String>,
-    pub total_tests: usize,
+    pub pending: BTreeSet<String>,
+    /// Tests per test class, as counted in the last run that ran it.
+    pub test_counts: BTreeMap<String, usize>,
 }
 
-impl State {
-    pub fn new() -> State {
-        State {
-            format: FORMAT,
-            ..State::default()
-        }
-    }
+/// Why each test ran in the last `jloop test`, for `jloop why`.
+#[derive(Serialize, Deserialize, Debug, Default)]
+pub struct LastRun {
+    /// Classes that changed since the run before, as graph nodes.
+    pub changed: Vec<String>,
+    /// Test classes that ran, and why.
+    pub reasons: BTreeMap<String, Reason>,
+    /// Set when Maven ran the tests instead of jloop.
+    pub fallback: Option<String>,
 }
 
 pub fn save_config(paths: &Paths, config: &Config) -> Result<()> {
@@ -187,6 +206,20 @@ pub fn load_config(paths: &Paths) -> Result<Config> {
 
 pub fn save_state(paths: &Paths, state: &State) -> Result<()> {
     write_json(&paths.state(), state)
+}
+
+/// The saved state, or `None` when there is none or it cannot be trusted: then every test runs.
+pub fn load_state(paths: &Paths) -> Option<State> {
+    let state: State = read_json(&paths.state()).ok()?;
+    (state.format == FORMAT).then_some(state)
+}
+
+pub fn save_last_run(paths: &Paths, last: &LastRun) -> Result<()> {
+    write_json(&paths.last_run(), last)
+}
+
+pub fn load_last_run(paths: &Paths) -> Option<LastRun> {
+    read_json(&paths.last_run()).ok()
 }
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -256,24 +289,6 @@ pub fn first_change(
         .keys()
         .find(|path| !now.contains_key(*path))
         .map(|path| format!("{path} was deleted"))
-}
-
-/// blake3 of every `.class` file under a folder, by relative path.
-pub fn hash_classes(dir: &Path, into: &mut BTreeMap<String, String>, prefix: &str) -> Result<()> {
-    if !dir.is_dir() {
-        return Ok(());
-    }
-    for entry in WalkDir::new(dir).sort_by_file_name() {
-        let entry = entry?;
-        if entry.file_type().is_file() && entry.path().extension().is_some_and(|e| e == "class") {
-            let rel = entry.path().strip_prefix(dir).unwrap_or(entry.path());
-            into.insert(
-                format!("{prefix}/{}", rel.display()),
-                hash_file(entry.path())?,
-            );
-        }
-    }
-    Ok(())
 }
 
 /// Starts a fresh `.jloop/last.log` and returns it.

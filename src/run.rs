@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use walkdir::WalkDir;
 
+use crate::NAME;
 use crate::compile::write_argfile;
 use crate::jdk::Jdk;
 use crate::state::{Config, Paths, Step};
@@ -76,7 +77,7 @@ pub fn ensure_runner(paths: &Paths, config: &Config, jdk: &Jdk, log: &mut File) 
     log.write_all(&output.stdout)?;
     if !output.status.success() {
         bail!(
-            "cannot compile the test runner against junit-platform-launcher {} (see .jloop/last.log)",
+            "cannot compile the test runner against junit-platform-launcher {} (see .{NAME}/last.log)",
             config.junit_platform_version
         );
     }
@@ -116,18 +117,14 @@ pub fn is_test_class_name(simple: &str) -> bool {
 }
 
 /// Every class compiled from the project, by binary name: the frames worth showing in a trace.
-pub fn project_classes(paths: &Paths) -> Result<BTreeSet<String>> {
+pub fn project_classes(dirs: &[PathBuf]) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
-    for step in [Step::Main, Step::Test] {
-        let dir = paths.classes(step);
-        if !dir.is_dir() {
-            continue;
-        }
-        for entry in WalkDir::new(&dir) {
+    for dir in dirs.iter().filter(|d| d.is_dir()) {
+        for entry in WalkDir::new(dir) {
             let entry = entry?;
             if entry.file_type().is_file() && entry.path().extension().is_some_and(|e| e == "class")
             {
-                let rel = entry.path().strip_prefix(&dir)?.with_extension("");
+                let rel = entry.path().strip_prefix(dir)?.with_extension("");
                 names.insert(rel.to_string_lossy().replace('/', "."));
             }
         }

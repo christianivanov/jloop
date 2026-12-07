@@ -6,10 +6,11 @@ import java.math.MathContext;
 /** French amortization: every monthly payment is the same. */
 public class LoanCalculator {
     private static final MathContext MC = MathContext.DECIMAL64;
-    private static final BigDecimal MONTHS_PER_YEAR = BigDecimal.valueOf(12);
-    private static final BigDecimal HUNDRED = BigDecimal.valueOf(100);
 
     public Money monthlyPayment(Loan loan) {
+        if (loan.getMonths() > LoanLimits.MAX_MONTHS) {
+            throw new IllegalArgumentException("a loan lasts at most " + LoanLimits.MAX_MONTHS + " months");
+        }
         BigDecimal principal = loan.getPrincipal().getAmount();
         BigDecimal months = BigDecimal.valueOf(loan.getMonths());
         BigDecimal rate = monthlyRate(loan.getAnnualRatePercent());
@@ -26,6 +27,16 @@ public class LoanCalculator {
 
     /** Package-private on purpose: the tests use it from the same package. */
     static BigDecimal monthlyRate(BigDecimal annualRatePercent) {
-        return annualRatePercent.divide(HUNDRED, MC).divide(MONTHS_PER_YEAR, MC);
+        return Rates.monthly(annualRatePercent);
+    }
+
+    /** A nested class: for jloop it is part of LoanCalculator. */
+    private static final class Rates {
+        private static final BigDecimal HUNDRED = BigDecimal.valueOf(100);
+        private static final BigDecimal MONTHS_PER_YEAR = BigDecimal.valueOf(12);
+
+        static BigDecimal monthly(BigDecimal annualRatePercent) {
+            return annualRatePercent.divide(HUNDRED, MC).divide(MONTHS_PER_YEAR, MC);
+        }
     }
 }

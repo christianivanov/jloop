@@ -97,7 +97,7 @@ pub fn run(root: &Path) -> Result<u8> {
     let maven_time = started.elapsed();
     let debug = maven::parse_debug_log(&fs::read_to_string(&test_log)?);
     if !green {
-        let mut message = "`mvn test` fails: jloop needs a green build to start from".to_string();
+        let mut message = format!("`mvn test` fails: {NAME} needs a green build to start from");
         for line in debug.errors.iter().take(8) {
             message.push_str(&format!(
                 "\n  {}",
@@ -107,22 +107,105 @@ pub fn run(root: &Path) -> Result<u8> {
         message.push_str(&format!("\n  Maven log: {}", paths.rel(&test_log)));
         bail!(message);
     }
+
+    // 2-5. Everything jloop needs to know, from that build.
+    let mut config = learn(&paths, &jdk, &mvn, &debug)?;
+    state::save_config(&paths, &config)?;
+
+    // 6. Everything once with jloop, compared with what Surefire reported.
+    eprintln!("{NAME}: compiling and running every test without Maven...");
+    let start = Instant::now();
+    let mut log = state::new_log(&paths, "init")?;
+    let outcome = test::execute(
+        &paths,
+        &config,
+        &jdk,
+        &mut log,
+        start,
+        Some(&format!("`{NAME} init` runs every test")),
+    )?;
+    let maven_counts = maven::read_surefire_reports(&config.reports_dir)?;
+    let maven_total: usize = maven_counts.values().map(|c| c.0).sum();
+    match (&outcome.run, &outcome.compile_error) {
+        (Some(result), _) => {
+            if let Some(difference) = compare(&maven_counts, result) {
+                config.maven_only.push(difference);
+            }
+        }
+        (None, Some(error)) => config.maven_only.push(format!(
+            "{NAME} cannot compile what Maven compiles: {error}"
+        )),
+        (None, None) => config
+            .maven_only
+            .push("the test JVM stopped before the tests finished".to_string()),
+    }
+    state::save_config(&paths, &config)?;
+
+    // 7. Tell the agents, unless only Maven will do.
+    let mut lines = Vec::new();
+    if config.maven_only.is_empty() {
+        let counts = report::Counts::of(
+            &outcome
+                .run
+                .as_ref()
+                .map(|r| r.results.clone())
+                .unwrap_or_default(),
+        );
+        lines.push(format!(
+            "OK {NAME} and Maven ran the same {maven_total} tests ({}): use `{NAME} test` from now on",
+            counts.describe()
+        ));
+        lines.push(format!(
+            "  mvn -X clean test: {}, {NAME} test --all: {}",
+            report::seconds(maven_time),
+            report::seconds(start.elapsed())
+        ));
+        lines.extend(update_gitignore(root)?);
+        lines.extend(update_agent_files(root)?);
+        report::print(&lines);
+        Ok(exit::OK)
+    } else {
+        lines.push(
+            "WARNING only Maven can run this project's tests faithfully, because:".to_string(),
+        );
+        for reason in config.maven_only.iter().take(report::MAX_LINES - 4) {
+            lines.push(format!("  - {reason}"));
+        }
+        lines.push(format!(
+            "  `{NAME} test` will run `mvn test` and summarise it"
+        ));
+        lines.extend(update_gitignore(root)?);
+        lines.extend(update_agent_files(root)?);
+        lines.push(report::log_line());
+        lines.truncate(report::MAX_LINES);
+        report::print(&lines);
+        Ok(exit::OK)
+    }
+}
+
+/// Learns from a green `mvn -X clean test` how this project builds and tests: javac options and
+/// classpaths, the test classpath, resources, the launcher, and what jloop cannot reproduce.
+/// Used by `init` and again by the Maven fallback once Maven passes.
+pub fn learn(paths: &Paths, jdk: &Jdk, mvn: &Path, debug: &DebugLog) -> Result<Config> {
+    let root = paths.root.as_path();
+    let maven_dir = paths.maven();
+    fs::create_dir_all(&maven_dir)?;
     match &debug.java_runtime {
         Some(runtime) if !jdk::same_dir(runtime, &jdk.home) => bail!(
-            "Maven runs on the JDK in {} but jloop found {}: set JAVA_HOME so both use the same one",
+            "Maven runs on the JDK in {} but {NAME} found {}: set JAVA_HOME so both use the same one",
             runtime.display(),
             jdk.home.display()
         ),
         _ => {}
     }
 
-    // 2. The test classpath and the effective POM.
+    // The test classpath and the effective POM.
     let classpath_file = maven_dir.join("test-classpath.txt");
     let pom_file = maven_dir.join("effective-pom.xml");
     eprintln!("{NAME}: reading the classpath and the effective POM...");
     let setup_log = maven_dir.join("setup.log");
     let ok = maven::run(
-        &mvn,
+        mvn,
         root,
         &[
             "dependency:build-classpath",
@@ -144,7 +227,7 @@ pub fn run(root: &Path) -> Result<u8> {
         bail!("multi-module projects are not supported yet");
     }
 
-    // 3. Scope and the configuration jloop cannot reproduce.
+    // Scope and the configuration jloop cannot reproduce.
     let mut maven_only = Vec::new();
     for mojo in &debug.mojos {
         let known = KNOWN_MOJOS
@@ -174,12 +257,12 @@ pub fn run(root: &Path) -> Result<u8> {
     let junit = junit_platform(&test_dependencies)?;
 
     let build_dir = pom.build_dir.clone().unwrap_or_else(|| root.join("target"));
-    let main_debug = compile_debug(&debug, "default-compile", root, "src/main/java")?;
-    let test_debug = compile_debug(&debug, "default-testCompile", root, "src/test/java")?;
+    let main_debug = compile_debug(debug, "default-compile", root, "src/main/java")?;
+    let test_debug = compile_debug(debug, "default-testCompile", root, "src/test/java")?;
     let main_out = output_dir(&main_debug, &build_dir.join("classes"));
     let test_out = output_dir(&test_debug, &build_dir.join("test-classes"));
     for (debug, step) in [(&main_debug, Step::Main), (&test_debug, Step::Test)] {
-        check_java_release(&debug.options, &jdk)?;
+        check_java_release(&debug.options, jdk)?;
         for source_root in &debug.source_roots {
             if source_root.starts_with(&build_dir) {
                 maven_only.push(format!(
@@ -221,20 +304,29 @@ pub fn run(root: &Path) -> Result<u8> {
         options: maven::portable_options(&test_debug.options),
     };
 
-    // 4. Resources as Maven processed them (filtering included): everything but classes.
+    // Resources as Maven processed them (filtering included): everything but classes.
+    let resources = paths.dir.join("resources");
+    if resources.exists() {
+        fs::remove_dir_all(&resources)?;
+    }
     copy_resources(&main_out, &paths.resources(Step::Main))?;
     copy_resources(&test_out, &paths.resources(Step::Test))?;
 
-    // 5. junit-platform-launcher in the same version as the project's junit-platform-engine.
+    // junit-platform-launcher in the same version as the project's junit-platform-engine.
     let launcher = match junit.launcher {
         Some(_) => None,
-        None => Some(download_launcher(&mvn, &paths, &junit.version)?),
+        None => Some(download_launcher(mvn, paths, &junit.version)?),
     };
 
+    let reports_dir = pom
+        .surefire_values
+        .get("reportsDirectory")
+        .map(|d| root.join(d))
+        .unwrap_or_else(|| build_dir.join("surefire-reports"));
     let resource_dirs: Vec<PathBuf> = pom.resource_dirs.iter().map(|d| root.join(d)).collect();
-    let mut config = Config {
+    Ok(Config {
         format: state::format(),
-        maven: mvn.clone(),
+        maven: mvn.to_path_buf(),
         jdk_home: jdk.home.clone(),
         jdk_fingerprint: jdk.fingerprint.clone(),
         main,
@@ -244,74 +336,11 @@ pub fn run(root: &Path) -> Result<u8> {
         junit_platform_version: junit.version,
         inputs: state::fingerprint_inputs(root, &resource_dirs)?,
         resource_dirs,
+        maven_main_out: main_out,
+        maven_test_out: test_out,
+        reports_dir,
         maven_only,
-    };
-    state::save_config(&paths, &config)?;
-
-    // 6. Everything once with jloop, compared with what Surefire reported.
-    eprintln!("{NAME}: compiling and running every test without Maven...");
-    let start = Instant::now();
-    let mut log = state::new_log(&paths, "init")?;
-    let outcome = test::execute(&paths, &config, &jdk, &mut log, start)?;
-    let reports_dir = pom
-        .surefire_values
-        .get("reportsDirectory")
-        .map(|d| root.join(d))
-        .unwrap_or_else(|| build_dir.join("surefire-reports"));
-    let maven_counts = maven::read_surefire_reports(&reports_dir)?;
-    let maven_total: usize = maven_counts.values().map(|c| c.0).sum();
-    match (&outcome.run, &outcome.compile_error) {
-        (Some(result), _) => {
-            if let Some(difference) = compare(&maven_counts, result) {
-                config.maven_only.push(difference);
-            }
-        }
-        (None, Some(error)) => config
-            .maven_only
-            .push(format!("jloop cannot compile what Maven compiles: {error}")),
-        (None, None) => config
-            .maven_only
-            .push("the test JVM stopped before the tests finished".to_string()),
-    }
-    state::save_config(&paths, &config)?;
-
-    // 7. Tell the agents, unless only Maven will do.
-    let mut lines = Vec::new();
-    if config.maven_only.is_empty() {
-        let counts = report::Counts::of(
-            &outcome
-                .run
-                .as_ref()
-                .map(|r| r.results.clone())
-                .unwrap_or_default(),
-        );
-        lines.push(format!(
-            "OK {NAME} and Maven ran the same {maven_total} tests ({}): use `{NAME} test` from now on",
-            counts.describe()
-        ));
-        lines.push(format!(
-            "  mvn -X clean test: {}, {NAME} test --all: {}",
-            report::seconds(maven_time),
-            report::seconds(start.elapsed())
-        ));
-        lines.extend(update_gitignore(root)?);
-        lines.extend(update_agent_files(root)?);
-        report::print(&lines);
-        Ok(exit::OK)
-    } else {
-        lines.push(
-            "WARNING only Maven can run this project's tests faithfully, because:".to_string(),
-        );
-        for reason in config.maven_only.iter().take(report::MAX_LINES - 4) {
-            lines.push(format!("  - {reason}"));
-        }
-        lines.extend(update_gitignore(root)?);
-        lines.push("  CLAUDE.md and AGENTS.md left alone: keep using `mvn test` here".to_string());
-        lines.push(report::log_line());
-        lines.truncate(report::MAX_LINES);
-        report::print(&lines);
-        Ok(exit::OK)
-    }
+    })
 }
 
 fn mvn_name(mvn: &Path) -> String {
@@ -531,7 +560,7 @@ fn compare(maven: &maven::ReportCounts, run: &RunResult) -> Option<String> {
         let class = result.class.clone().unwrap_or_default();
         if !result.test {
             if result.status == Status::Failed {
-                return Some(format!("{class} fails with jloop before its tests run"));
+                return Some(format!("{class} fails with {NAME} before its tests run"));
             }
             continue;
         }
@@ -553,8 +582,8 @@ fn compare(maven: &maven::ReportCounts, run: &RunResult) -> Option<String> {
         let j = jloop.get(class).copied().unwrap_or_default();
         if m != j {
             return Some(format!(
-                "results differ from Maven's (Maven ran {} tests, jloop {}); first in {class}: \
-                 Maven {} run/{} skipped/{} failed, jloop {} run/{} skipped/{} failed",
+                "results differ from Maven's (Maven ran {} tests, {NAME} {}); first in {class}: \
+                 Maven {} run/{} skipped/{} failed, {NAME} {} run/{} skipped/{} failed",
                 total(maven),
                 total(&jloop),
                 m.0,

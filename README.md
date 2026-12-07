@@ -17,8 +17,9 @@ runs **only the tests your change affects**, and prints a summary short enough f
 ---
 
 > [!WARNING]
-> jloop is a hobby project in early development. The commands below describe the design for v0.1;
-> they do not all work yet. See the [roadmap](#roadmap).
+> jloop is a hobby project in early development. Every command below works on the sample projects
+> in `tests/fixtures`, but jloop has not yet been checked against real projects: that is phase 3 of
+> the [roadmap](#roadmap). Until then, keep running `mvn verify` before you trust a change.
 
 ## Why
 
@@ -117,8 +118,34 @@ Built to be read by an agent: no colours when there is no terminal, no progress 
   log: .jloop/last.log
   ```
 - Nothing affected: `OK 0 affected tests. Nothing was verified beyond compilation.`
+- Tests that ran only because they use Spring are counted in the summary:
+  `OK 3 passed (3 of 4 tests, 3.5s, incl. 3 Spring tests)`.
 - Falling back to Maven: `FALLBACK mvn test: pom.xml changed`, then the same summary built from
-  `target/surefire-reports/*.xml`.
+  `target/surefire-reports/*.xml`:
+
+  ```text
+  FALLBACK mvn test: src/main/resources/rates.properties changed
+  FAIL 16 passed, 1 failed, 1 skipped (18 of 18 tests, 8.0s)
+  RateTableTest.readsRatesFromTheClasspath:15
+    expected: <3.10> but was: <3.20>
+  log: .jloop/last.log
+  ```
+
+### Why did that test run?
+
+`jloop why` explains the last `jloop test`, one test class at a time:
+
+```text
+$ jloop why RateSourceTest
+com.example.loans.RateSourceTest ran in the last `jloop test`: it reaches a changed class
+  RateSourceTest -> RateSource -> RateTable (changed)
+
+$ jloop why MoneyTest
+com.example.loans.MoneyTest did not run in the last `jloop test`: it does not reach any changed class
+  changed: RateTable
+```
+
+Other answers: it failed in the run before, it uses the Spring context, `--all`, or Maven ran it.
 
 ## How it works
 
@@ -152,8 +179,9 @@ Built to be read by an agent: no colours when there is no terminal, no progress 
 
 Tests that load a Spring context run on any change to `src/main`.
 
-Changes to `pom.xml`, `.mvn/`, any resource or the JDK version make jloop hand over to Maven and
-rebuild its baseline when Maven passes.
+Changes to `pom.xml`, `.mvn/`, any resource or the JDK version make jloop hand over to Maven
+(`mvn -X clean test`). When Maven passes, jloop learns the new setup from it and takes that code as
+its new baseline; until then, every run goes to Maven.
 
 ## Scope (v0.1)
 
@@ -166,13 +194,14 @@ rebuild its baseline when Maven passes.
 | macOS and Linux | Windows |
 
 `jloop init` detects anything out of scope and explains why. Surefire settings jloop cannot
-reproduce (`argLine`, environment variables, test filters…) are listed, and the project is marked
-to always use Maven.
+reproduce (`argLine`, environment variables, test filters…) and plugins that run during `mvn test`
+are listed, and the project is marked to always use Maven: `jloop test` then runs `mvn test` and
+gives the same short summary.
 
 ## Roadmap
 
 - [x] **Phase 1, run without Maven:** `init` and `test --all` on a sample project with JUnit and Lombok
-- [ ] **Phase 2, pick the tests:** class-file reader, dependency graph, `jloop test`, `jloop why`
+- [x] **Phase 2, pick the tests:** class-file reader, dependency graph, `jloop test`, `jloop why`
 - [ ] **Phase 3, prove it:** zero false greens under mutation testing on two real projects,
       timings in `BENCHMARK.md`
 - [ ] **Phase 4 (maybe), stay warm:** a long-lived process that keeps `javac` hot, only if the
@@ -198,7 +227,8 @@ current shell:
 cargo test
 ```
 
-Set `JLOOP_SKIP_JAVA_TESTS=1` to run only the Rust unit tests.
+They take a few minutes, mostly spent in Maven. Set `JLOOP_SKIP_JAVA_TESTS=1` to run only the
+Rust unit tests.
 
 ## License
 

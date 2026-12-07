@@ -4,47 +4,13 @@
 //! Needs a JDK (17+) and Maven, as jloop itself does: `. dev/env.sh` sets them up. Set
 //! JLOOP_SKIP_JAVA_TESTS=1 to skip on purpose.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const JLOOP: &str = env!("CARGO_BIN_EXE_jloop");
-
-struct Out {
-    code: i32,
-    stdout: String,
-}
-
-fn jloop(dir: &Path, args: &[&str]) -> Out {
-    let output = Command::new(JLOOP)
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .expect("run jloop");
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    println!(
-        "$ jloop {}\n{stdout}{}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Out {
-        code: output.status.code().expect("exit code"),
-        stdout,
-    }
-}
-
-fn copy_dir(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
+use common::*;
 
 /// Every file under `target/` with its modification time.
 fn snapshot(dir: &Path) -> Vec<(PathBuf, std::time::SystemTime)> {
@@ -64,40 +30,12 @@ fn snapshot(dir: &Path) -> Vec<(PathBuf, std::time::SystemTime)> {
     files
 }
 
-/// Replaces text in a file and returns the original content.
-fn edit(path: &Path, from: &str, to: &str) -> String {
-    let original = fs::read_to_string(path).unwrap();
-    assert!(original.contains(from), "{from} not in {}", path.display());
-    fs::write(path, original.replace(from, to)).unwrap();
-    original
-}
-
-fn check_format(out: &Out) {
-    let lines: Vec<&str> = out.stdout.lines().collect();
-    assert!(lines.len() <= 40, "more than 40 lines");
-    assert_eq!(lines.last().copied(), Some("log: .jloop/last.log"));
-    assert!(!out.stdout.contains('\x1b'), "colours without a terminal");
-}
-
 #[test]
 fn phase_one_on_the_sample_project() {
-    if std::env::var_os("JLOOP_SKIP_JAVA_TESTS").is_some() {
-        eprintln!("skipped: JLOOP_SKIP_JAVA_TESTS is set");
+    if !java_available() {
         return;
     }
-    let has_maven = Command::new("mvn")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success());
-    assert!(
-        has_maven,
-        "this test needs Maven and a JDK on the PATH: run `. dev/env.sh` first"
-    );
-
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample");
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sample-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    copy_dir(&fixture, &dir);
+    let dir = fresh_copy("sample", "phase1");
     let main = dir.join("src/main/java/com/example/loans");
     let tests = dir.join("src/test/java/com/example/loans");
 
@@ -106,7 +44,7 @@ fn phase_one_on_the_sample_project() {
     assert_eq!(init.code, 0);
     assert!(
         init.stdout
-            .starts_with("OK jloop and Maven ran the same 15 tests (14 passed, 1 skipped)")
+            .starts_with("OK jloop and Maven ran the same 18 tests (17 passed, 1 skipped)")
     );
     assert!(
         fs::read_to_string(dir.join("CLAUDE.md"))
@@ -126,7 +64,7 @@ fn phase_one_on_the_sample_project() {
     assert!(
         green
             .stdout
-            .starts_with("OK 14 passed, 1 skipped (15 of 15 tests, ")
+            .starts_with("OK 17 passed, 1 skipped (18 of 18 tests, ")
     );
     check_format(&green);
     assert_eq!(
@@ -151,11 +89,11 @@ fn phase_one_on_the_sample_project() {
     assert!(
         failing
             .stdout
-            .starts_with("FAIL 10 passed, 4 failed, 1 skipped (15 of 15 tests, ")
+            .starts_with("FAIL 13 passed, 4 failed, 1 skipped (18 of 18 tests, ")
     );
     for header in [
-        "LoanCalculatorTest.monthlyPaymentWithoutInterest:33",
-        "LoanCalculatorTest$TotalInterest.isNeverNegative:67",
+        "LoanCalculatorTest.monthlyPaymentWithoutInterest:34",
+        "LoanCalculatorTest$TotalInterest.isNeverNegative:73",
         "MoneyTest.roundsHalfEven[1]:29",
         "MoneyTest.roundsHalfEven[3]:29",
     ] {
@@ -167,7 +105,7 @@ fn phase_one_on_the_sample_project() {
     assert!(
         failing
             .stdout
-            .contains("  at LoanCalculator.monthlyPayment(LoanCalculator.java:17)")
+            .contains("  at LoanCalculator.monthlyPayment(LoanCalculator.java:18)")
     );
     check_format(&failing);
     let maven = Command::new("mvn")
@@ -186,8 +124,8 @@ fn phase_one_on_the_sample_project() {
         })
         .sum();
     assert_eq!(maven_failures, 4, "Maven should fail the same 4 tests");
-    fs::write(main.join("Money.java"), &money).unwrap();
-    fs::write(main.join("LoanCalculator.java"), &calculator).unwrap();
+    drop(money);
+    drop(calculator);
 
     // Does not compile: exit 2 with javac's errors.
     let money = edit(
@@ -208,16 +146,14 @@ fn phase_one_on_the_sample_project() {
             .contains("src/main/java/com/example/loans/Money.java:21: error: cannot find symbol")
     );
     check_format(&broken);
-    fs::write(main.join("Money.java"), &money).unwrap();
+    drop(money);
 
     // The JVM dies half way: exit 3, never green, and the state stays as it was.
     let state_before = fs::read_to_string(dir.join(".jloop/state.json")).unwrap();
-    let exit_test = tests.join("OnShutdownTest.java");
-    fs::write(
-        &exit_test,
+    let exit_test = create(
+        &tests.join("OnShutdownTest.java"),
         "package com.example.loans;\n\nclass OnShutdownTest {\n    @org.junit.jupiter.api.Test\n    void stopsTheJvm() {\n        System.exit(1);\n    }\n}\n",
-    )
-    .unwrap();
+    );
     let crash = jloop(&dir, &["test", "--all"]);
     assert_eq!(crash.code, 3);
     assert!(
@@ -235,24 +171,10 @@ fn phase_one_on_the_sample_project() {
         fs::read_to_string(dir.join(".jloop/state.json")).unwrap(),
         state_before
     );
-    fs::remove_file(&exit_test).unwrap();
+    drop(exit_test);
 
     // Back to green.
     assert_eq!(jloop(&dir, &["test", "--all"]).code, 0);
-
-    // A changed pom.xml is not silently ignored.
-    edit(
-        &dir.join("pom.xml"),
-        "</project>",
-        "<!-- changed -->\n</project>",
-    );
-    let stale = jloop(&dir, &["test", "--all"]);
-    assert_eq!(stale.code, 3);
-    assert!(
-        stale
-            .stdout
-            .starts_with("ERROR pom.xml changed since `jloop init`")
-    );
 
     // clean removes everything jloop made.
     assert_eq!(jloop(&dir, &["clean"]).code, 0);

@@ -139,17 +139,17 @@ solo en el de ejemplo.
 - Carpetas de fuentes dentro de `target/` (código generado por plugins), opciones de módulos
   (`--module-path`) y `-Xplugin`.
 - Que la comparación de D12 no cuadre, o que jloop no compile lo que Maven compila.
-En ese caso `init` termina con un aviso, no toca CLAUDE.md ni AGENTS.md (les diría que usen
-`jloop test`, que no serviría) y `jloop test` explica el motivo con código 3.
+En ese caso `init` termina con un aviso y `jloop test` usa siempre Maven (ver D28; en la fase 1
+terminaba con código 3 y no se tocaban CLAUDE.md ni AGENTS.md).
 Fuera de alcance, `init` se para con código 3: Gradle, multimódulo, Kotlin/Groovy/Scala,
 `module-info.java`, TestNG, JUnit 4 sin Vintage, Java < 17, Windows.
 
-**D14. El fallback a Maven queda para la fase 2.**
+**D14. El fallback a Maven queda para la fase 2.** — *superada por D27*
 Está en los criterios de la fase 2 ("cambia pom.xml o un recurso y se usa Maven"). En la fase 1, si
 cambian `pom.xml`, `.mvn/`, un recurso o el JDK desde `init`, `jloop test` lo dice y sale con código
 3 ("run `jloop init` again"). Nunca se ejecuta con datos viejos.
 
-**D15. En la fase 1, `jloop test` es `jloop test --all`.**
+**D15. En la fase 1, `jloop test` es `jloop test --all`.** — *superada: la fase 2 ya elige*
 La selección es de la fase 2, y lanzar de más es el lado seguro. `jloop why` responde que aún no
 existe (código 3).
 
@@ -196,3 +196,86 @@ pista, salvo con `JLOOP_SKIP_JAVA_TESTS=1`. Tarda ~1 minuto en esta máquina.
 **Nota sobre tiempos.** En esta máquina el editor tiene la CPU muy cargada (carga media ~30 en dos
 núcleos) y los tiempos varían mucho entre ejecuciones. No se sacan conclusiones de velocidad hasta
 la fase 3.
+
+## 2026-12-07 · Fase 2
+
+**D22. Lector de `.class` mínimo.**
+`classfile.rs` lee la constant pool, la clase, la superclase y las interfaces, y nada más (ni
+campos, ni métodos, ni atributos). Si un `.class` no se entiende (etiqueta desconocida, archivo
+truncado), esa ejecución lanza todos los tests y lo dice en el log: nunca se adivina.
+
+**D23. Cómo se encuentran los nombres en los textos Utf8.**
+Cada texto se corta en palabras hechas de caracteres de identificador, `/`, `.` y `$`. Cada palabra
+se prueba tal cual, sin la `L` inicial (descriptores como `Lcom/x/B;`) y con los puntos cambiados por
+barras (`Class.forName("com.x.B")`). Solo cuentan nombres de clases del propio proyecto, y nunca un
+nombre simple suelto (`"B"`): así se evitan falsos enlaces con cadenas de texto normales.
+
+**D24. Qué guarda el estado.**
+`state.json` (formato 2): el hash de cada `.class`, el grafo nuevo, las clases de `src/main`, los
+tests pendientes (por clase de test) y cuántos tests tiene cada clase de test. Con eso sale el "12 of
+2000 tests" sin ejecutar los 2000. El grafo guardado es el nuevo; la unión con el anterior se hace al
+elegir, que es cuando hace falta para encontrar clases borradas. `last-run.json` guarda por qué se
+eligió cada test, para `jloop why`.
+
+**D25. Tests de Spring.**
+Una clase de test usa el contexto de Spring si ella, o cualquier clase de `src/test` a la que llega
+por el grafo (su superclase, una anotación propia, una clase de ayuda), menciona
+`org/springframework/test/context/`, `org/springframework/boot/test/context/` u
+`org/springframework/boot/test/autoconfigure/`. Así se cubren `@SpringJUnitConfig`,
+`@ContextConfiguration`, `@SpringBootTest`, los `@WebMvcTest` y compañía, por herencia o por
+anotación propia. Sobra más que falta: es el lado seguro. El resumen cuenta los tests que se
+ejecutaron *solo* por esta regla: `incl. 3 Spring tests`.
+
+**D26. `jloop why` explica la última ejecución.**
+No calcula qué pasaría ahora: cuenta por qué se eligió (o no) cada clase de test en el último
+`jloop test`, que es la pregunta que surge al leer un resultado. Acepta el nombre completo o el simple;
+si el simple es ambiguo, lo dice. El formato está en el README ("Why did that test run?"): una
+frase con el motivo y, si llegó a una clase cambiada, el camino `XTest -> A -> B (changed)`; si no se
+ejecutó, la lista de clases cambiadas.
+
+**D27. El fallback a Maven.**
+- Si cambian `pom.xml`, `.mvn/`, un recurso o el JDK: `mvn -X clean test`. Se imprime
+  `FALLBACK mvn test: <motivo>` y debajo el resumen de siempre, sacado de los XML de Surefire
+  (fallos con la misma cabecera y las mismas líneas `at`). Si Maven no compila, los errores salen de
+  su log con el mismo formato que los de jloop (código 2). Cualquier otro fallo de Maven, código 3.
+- Si Maven pasa, se rehace todo lo que aprendió `init` (opciones de javac, classpath, recursos,
+  launcher, qué no se puede reproducir) desde ese mismo log, jloop compila el código y esa
+  compilación es la nueva línea base. No se repite la comparación con Surefire de D12: habría que
+  ejecutar todos los tests otra vez.
+- Si Maven falla, no se toca nada, y la siguiente ejecución vuelve a Maven hasta que pase. Si se
+  deshace el cambio (por ejemplo, se restaura el recurso), las huellas vuelven a coincidir y jloop
+  sigue por su cuenta desde su última línea base buena.
+- `-X clean` porque, si no, Maven podría no recompilar y no imprimir las opciones (ver D8). Además
+  así los informes de Surefire son todos nuevos.
+
+**D28. Proyectos "solo Maven".**
+Ahora que existe el fallback, `jloop test` ejecuta `mvn test` (sin `-X` ni `clean`) y da el mismo
+resumen. Solo se leen los informes de Surefire escritos durante esa ejecución, para no mezclar
+resultados viejos. `init` ya sí añade el bloque a CLAUDE.md/AGENTS.md en estos proyectos.
+
+**D29. Fixtures y tests de la fase 2.**
+- `tests/fixtures/sample` crece con un caso para cada regla: una interfaz `RateSource` cuya
+  implementación se carga con `ServiceLoader` (el test solo conoce la interfaz), una constante
+  `LoanLimits.MAX_MONTHS` que javac copia dentro de `LoanCalculator`, una clase anidada
+  `LoanCalculator.Rates` y una clase `Fees` que un test carga por nombre (`Class.forName`), para el
+  caso de la clase borrada. Ahora tiene 18 tests.
+- `tests/fixtures/spring`: Spring Framework 6.2.19 sin Boot (`spring-context` + `spring-test`), para
+  que sea pequeño. Tres tests de Spring (directo, por superclase y por anotación propia), un test
+  normal y un `@Component` (`AuditLog`) que no nombra nadie.
+- `tests/selection.rs` y `tests/spring.rs`: un `#[test]` por cada caso de la spec, sobre un único
+  proyecto inicializado por archivo (un `init` cada uno) y con un mutex para que no se pisen. Cada
+  cambio se deshace al terminar aunque el test falle. Toda la batería tarda unos 5 minutos en esta
+  máquina, casi todo en Maven.
+
+**O1. Observación: la herencia en los dos sentidos selecciona de más.**
+La regla de la spec (si B extiende o implementa S, S depende de B) hace que, cuando muchas clases
+comparten una superclase o interfaz, cambiar una de ellas lance los tests de todas. Un caso típico:
+si todos los tests heredan de un `AbstractIntegrationTest`, cambiar un test lanza todos sus
+hermanos. No da falsos verdes, solo cuesta tiempo. Se medirá en la fase 3 (el porcentaje de tests
+lanzados) antes de pensar en afinarlo.
+
+**O2. Observación: clases que se llaman `*Test` pero no son tests.**
+Como Surefire, jloop considera candidatas las clases abstractas y las anotaciones cuyo nombre
+coincide con los patrones (en el fixture de Spring, `AbstractSpringTest` y `SpringContextTest`).
+JUnit no encuentra tests en ellas, así que no cuentan en el resumen. Sí aparecen en el log y en
+`jloop why`.

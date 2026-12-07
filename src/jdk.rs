@@ -7,6 +7,8 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
+use crate::NAME;
+
 pub struct Jdk {
     pub home: PathBuf,
     /// JAVA_VERSION from the JDK's `release` file, e.g. `21.0.5`.
@@ -50,7 +52,7 @@ pub fn detect() -> Result<Jdk> {
     let feature = feature_version(&version);
     if feature < 17 {
         bail!(
-            "Java {version} is not supported: jloop needs Java 17 or later (JDK: {})",
+            "Java {version} is not supported: {NAME} needs Java 17 or later (JDK: {})",
             home.display()
         );
     }

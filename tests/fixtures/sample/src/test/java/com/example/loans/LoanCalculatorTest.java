@@ -1,6 +1,7 @@
 package com.example.loans;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -47,6 +48,11 @@ class LoanCalculatorTest {
         Loan loan = loan(sample.getProperty("principal"), sample.getProperty("annualRatePercent"),
                 Integer.parseInt(sample.getProperty("months")));
         assertEquals(Money.of("860.66"), calculator.monthlyPayment(loan));
+    }
+
+    @Test
+    void rejectsLoansLongerThanTheLimit() {
+        assertThrows(IllegalArgumentException.class, () -> calculator.monthlyPayment(loan("10000", "6", 600)));
     }
 
     @Test

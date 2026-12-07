@@ -5,9 +5,14 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use roxmltree::{Document, Node};
+
+use crate::compile::CompileFailure;
+use crate::run::{Failure, Frame, Status, TestResult};
+use crate::state::Step;
 
 /// `./mvnw` when the project has it, otherwise `mvn` from the PATH.
 pub fn find(root: &Path) -> Result<PathBuf> {
@@ -370,6 +375,189 @@ pub fn read_classpath_file(path: &Path) -> Result<Vec<PathBuf>> {
         .collect())
 }
 
+/// Surefire's XML reports written since `since`, as test results: what the fallback prints.
+/// Older reports are ignored, so results from a previous build never pass for new ones.
+pub fn surefire_results(dir: &Path, since: SystemTime) -> Result<Vec<TestResult>> {
+    let mut results = Vec::new();
+    if !dir.is_dir() {
+        return Ok(results);
+    }
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("TEST-") && n.ends_with(".xml"))
+        })
+        .filter(|p| {
+            p.metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t >= since)
+        })
+        .collect();
+    files.sort();
+    for file in files {
+        let text = fs::read_to_string(&file)?;
+        let doc =
+            Document::parse(&text).with_context(|| format!("cannot read {}", file.display()))?;
+        for case in doc.descendants().filter(|n| n.has_tag_name("testcase")) {
+            results.push(surefire_case(case));
+        }
+    }
+    Ok(results)
+}
+
+fn surefire_case(case: Node) -> TestResult {
+    let class = case.attribute("classname").unwrap_or("").to_string();
+    let name = case.attribute("name").unwrap_or("");
+    // `roundsHalfEven(String, String)[3]`: the method, and the invocation for the header.
+    let method = name.split(['(', '[']).next().unwrap_or(name).to_string();
+    let invocation = name
+        .rsplit_once('[')
+        .and_then(|(_, rest)| rest.strip_suffix(']'))
+        .filter(|n| n.chars().all(|c| c.is_ascii_digit()));
+    let mut id = format!("[surefire]/[class:{class}]/[method:{name}]");
+    if let Some(n) = invocation {
+        id.push_str(&format!("/[test-template-invocation:#{n}]"));
+    }
+    let problem = child(case, "failure").or_else(|| child(case, "error"));
+    let status = if problem.is_some() {
+        Status::Failed
+    } else if child(case, "skipped").is_some() {
+        Status::Skipped
+    } else {
+        Status::Successful
+    };
+    let failure = problem.map(|p| {
+        let trace = p.text().unwrap_or("").to_string();
+        let kind = p
+            .attribute("type")
+            .map(str::to_string)
+            .or_else(|| {
+                trace
+                    .lines()
+                    .next()
+                    .map(|l| l.split(':').next().unwrap_or(l).trim().to_string())
+            })
+            .unwrap_or_default();
+        parse_trace(
+            &trace,
+            kind,
+            p.attribute("message").map(str::to_string),
+            p.has_tag_name("failure"),
+        )
+    });
+    TestResult {
+        id,
+        test: true,
+        display: name.to_string(),
+        class: Some(class),
+        method: Some(method),
+        status,
+        failure,
+    }
+}
+
+/// The frames of a printed stack trace, and its deepest `Caused by`.
+fn parse_trace(trace: &str, kind: String, message: Option<String>, assertion: bool) -> Failure {
+    let mut frames = Vec::new();
+    let mut cause: Option<Failure> = None;
+    for line in trace.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("Caused by: ") {
+            let (kind, message) = match rest.split_once(": ") {
+                Some((k, m)) => (k.to_string(), Some(m.to_string())),
+                None => (rest.to_string(), None),
+            };
+            cause = Some(Failure {
+                kind,
+                assertion: false,
+                message,
+                frames: vec![],
+                cause: None,
+                trace: None,
+            });
+        } else if cause.is_none()
+            && let Some(frame) = line.strip_prefix("at ").and_then(parse_frame)
+        {
+            frames.push(frame);
+        }
+    }
+    Failure {
+        kind,
+        assertion,
+        message,
+        frames,
+        cause: cause.map(Box::new),
+        trace: Some(trace.to_string()),
+    }
+}
+
+/// `com.x.Foo.bar(Foo.java:12)`, possibly with a `module/` prefix.
+fn parse_frame(text: &str) -> Option<Frame> {
+    let (qualified, location) = text.split_once('(')?;
+    let qualified = qualified.rsplit('/').next()?;
+    let (class, method) = qualified.rsplit_once('.')?;
+    let location = location.strip_suffix(')')?;
+    let (file, line) = match location.rsplit_once(':') {
+        Some((file, line)) => (Some(file.to_string()), line.parse().unwrap_or(-1)),
+        None => (None, -1),
+    };
+    Some(Frame {
+        class: class.to_string(),
+        method: method.to_string(),
+        file,
+        line,
+    })
+}
+
+/// javac's errors as Maven prints them, after `COMPILATION ERROR :`. `None` when the build did
+/// not fail on compilation.
+pub fn compile_failure(log: &str, root: &Path) -> Option<CompileFailure> {
+    let mut lines = log
+        .lines()
+        .skip_while(|l| !l.contains("COMPILATION ERROR"))
+        .skip(1);
+    let root = format!("{}/", root.display());
+    let mut errors: Vec<Vec<String>> = Vec::new();
+    for line in lines.by_ref() {
+        if let Some(rest) = line.strip_prefix("[ERROR] ") {
+            errors.push(vec![maven_diagnostic(rest, &root)]);
+        } else if line.starts_with("[INFO] ")
+            && (line.trim_end().ends_with(" error") || line.trim_end().ends_with(" errors"))
+        {
+            break;
+        } else if line.starts_with('[') {
+            continue;
+        } else if let Some(error) = errors.last_mut() {
+            error.push(line.to_string());
+        }
+    }
+    if errors.is_empty() {
+        return None;
+    }
+    let step = if log
+        .lines()
+        .any(|l| l.contains("Failed to execute goal") && l.contains(":testCompile "))
+    {
+        Step::Test
+    } else {
+        Step::Main
+    };
+    Some(CompileFailure { step, errors })
+}
+
+/// `/p/src/A.java:[21,35] cannot find symbol` -> `src/A.java:21: error: cannot find symbol`.
+fn maven_diagnostic(text: &str, root: &str) -> String {
+    let text = text.strip_prefix(root).unwrap_or(text);
+    if let Some((file, rest)) = text.split_once(":[")
+        && let Some((position, message)) = rest.split_once("] ")
+    {
+        let line = position.split(',').next().unwrap_or(position);
+        return format!("{file}:{line}: error: {message}");
+    }
+    text.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,5 +676,70 @@ Java version: 21.0.13.1, vendor: Eclipse Adoptium, runtime: /jdk/Contents/Home
     #[test]
     fn rejects_multi_module_effective_poms() {
         assert!(parse_effective_pom("<projects><project/></projects>").is_err());
+    }
+
+    #[test]
+    fn reads_surefire_failures() {
+        let xml = r#"<testsuite><testcase name="roundsHalfEven(String, String)[3]" classname="a.MoneyTest">
+<failure message="expected: &lt;2.12&gt; but was: &lt;2.13&gt;" type="org.opentest4j.AssertionFailedError">org.opentest4j.AssertionFailedError: expected: &lt;2.12&gt; but was: &lt;2.13&gt;
+	at org.junit.jupiter.api.AssertionUtils.fail(AssertionUtils.java:151)
+	at a.MoneyTest.roundsHalfEven(MoneyTest.java:29)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:580)
+</failure></testcase>
+<testcase name="wraps" classname="a.MoneyTest"><error message="boom" type="java.lang.IllegalStateException">java.lang.IllegalStateException: boom
+	at a.Money.of(Money.java:12)
+Caused by: java.io.IOException: disk full
+	at a.Disk.write(Disk.java:3)
+</error></testcase>
+<testcase name="skipped" classname="a.MoneyTest"><skipped/></testcase></testsuite>"#;
+        let doc = Document::parse(xml).unwrap();
+        let cases: Vec<TestResult> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("testcase"))
+            .map(surefire_case)
+            .collect();
+        assert_eq!(cases[0].method.as_deref(), Some("roundsHalfEven"));
+        assert!(cases[0].id.ends_with("[test-template-invocation:#3]"));
+        let failure = cases[0].failure.as_ref().unwrap();
+        assert!(failure.assertion);
+        assert_eq!(
+            failure.message.as_deref(),
+            Some("expected: <2.12> but was: <2.13>")
+        );
+        assert_eq!(failure.frames[1].class, "a.MoneyTest");
+        assert_eq!(failure.frames[1].line, 29);
+        assert_eq!(failure.frames[2].class, "java.lang.reflect.Method");
+        let error = cases[1].failure.as_ref().unwrap();
+        assert!(!error.assertion);
+        assert_eq!(error.frames.len(), 1);
+        assert_eq!(error.cause.as_ref().unwrap().kind, "java.io.IOException");
+        assert_eq!(cases[2].status, Status::Skipped);
+    }
+
+    #[test]
+    fn reads_compile_errors_from_the_maven_log() {
+        let log = "\
+[INFO] Compiling 4 source files with javac [debug parameters release 17] to target/classes
+[INFO] -------------------------------------------------------------
+[ERROR] COMPILATION ERROR : 
+[INFO] -------------------------------------------------------------
+[ERROR] /p/src/main/java/a/Money.java:[21,35] cannot find symbol
+  symbol:   variable amnt
+  location: variable other of type a.Money
+[INFO] 1 error
+[INFO] -------------------------------------------------------------
+[ERROR] Failed to execute goal org.apache.maven.plugins:maven-compiler-plugin:3.14.1:compile (default-compile) on project x
+";
+        let failure = compile_failure(log, Path::new("/p")).unwrap();
+        assert_eq!(failure.step, Step::Main);
+        assert_eq!(
+            failure.errors,
+            [vec![
+                "src/main/java/a/Money.java:21: error: cannot find symbol".to_string(),
+                "  symbol:   variable amnt".to_string(),
+                "  location: variable other of type a.Money".to_string(),
+            ]]
+        );
+        assert!(compile_failure("[INFO] BUILD SUCCESS", Path::new("/p")).is_none());
     }
 }

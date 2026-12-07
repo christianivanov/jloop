@@ -59,9 +59,9 @@ pub fn fatal(error: &anyhow::Error) -> ExitCode {
 
 /// The summary line plus as many whole blocks as fit, never more than MAX_LINES in all. The first
 /// and the last line always show; blocks are never cut in half.
-pub fn fit(head: String, blocks: &[Vec<String>], noun: &str, tail: String) -> Vec<String> {
-    let mut lines = vec![head];
-    let room = MAX_LINES - 2;
+pub fn fit(head: Vec<String>, blocks: &[Vec<String>], noun: &str, tail: String) -> Vec<String> {
+    let room = MAX_LINES.saturating_sub(head.len() + 1);
+    let mut lines = head;
     let mut used = 0;
     let mut shown = 0;
     for (i, block) in blocks.iter().enumerate().take(MAX_FAILURES) {
@@ -117,26 +117,31 @@ pub fn seconds(elapsed: Duration) -> String {
 }
 
 /// A finished run. `total` is how many tests the project has.
+/// A finished run. `total` is how many tests the project has; `before` goes above the summary
+/// (the FALLBACK line); `note` ends up inside the summary's parentheses.
 pub fn tests(
     result: &RunResult,
     total: usize,
     elapsed: Duration,
     project: &BTreeSet<String>,
+    before: &[String],
+    note: Option<&str>,
 ) -> Vec<String> {
     let counts = Counts::of(&result.results);
+    let mut head = before.to_vec();
     if counts.ran() == 0 {
-        return vec![
-            "OK 0 tests found. Nothing was verified beyond compilation.".to_string(),
-            log_line(),
-        ];
+        head.push("OK 0 tests found. Nothing was verified beyond compilation.".to_string());
+        head.push(log_line());
+        return head;
     }
     let word = if counts.failed > 0 { "FAIL" } else { "OK" };
-    let head = format!(
-        "{word} {} ({} of {total} tests, {})",
+    let note = note.map(|n| format!(", {n}")).unwrap_or_default();
+    head.push(format!(
+        "{word} {} ({} of {total} tests, {}{note})",
         counts.describe(),
         counts.ran(),
         seconds(elapsed)
-    );
+    ));
     let blocks = failure_blocks(&result.results, project);
     fit(head, &blocks, "failures", log_line())
 }
@@ -157,17 +162,18 @@ pub fn crash(result: &RunResult, elapsed: Duration, project: &BTreeSet<String>) 
     context.push(format!("  finished before that: {}", counts.describe()));
     blocks.push(context);
     blocks.extend(failure_blocks(&result.results, project));
-    fit(head, &blocks, "failures", log_line())
+    fit(vec![head], &blocks, "failures", log_line())
 }
 
-pub fn compile(failure: &CompileFailure, elapsed: Duration) -> Vec<String> {
+pub fn compile(failure: &CompileFailure, elapsed: Duration, before: &[String]) -> Vec<String> {
     let n = failure.errors.len();
-    let head = format!(
+    let mut head = before.to_vec();
+    head.push(format!(
         "COMPILE ERROR {n} {} in {} sources ({})",
         if n == 1 { "error" } else { "errors" },
         failure.step.name(),
         seconds(elapsed)
-    );
+    ));
     let blocks: Vec<Vec<String>> = failure
         .errors
         .iter()
@@ -403,7 +409,12 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let blocks: Vec<Vec<String>> = (0..12).map(block).collect();
-        let lines = fit("FAIL head".into(), &blocks, "failures", "log: x".into());
+        let lines = fit(
+            vec!["FAIL head".into()],
+            &blocks,
+            "failures",
+            "log: x".into(),
+        );
         assert!(lines.len() <= MAX_LINES);
         assert_eq!(lines[0], "FAIL head");
         assert_eq!(lines[lines.len() - 1], "log: x");
@@ -415,7 +426,7 @@ mod tests {
     #[test]
     fn shows_at_most_ten_failures() {
         let blocks: Vec<Vec<String>> = (0..12).map(|i| vec![format!("T.t{i}")]).collect();
-        let lines = fit("FAIL".into(), &blocks, "failures", "log".into());
+        let lines = fit(vec!["FAIL".into()], &blocks, "failures", "log".into());
         assert_eq!(lines.len(), 1 + 10 + 1 + 1);
         assert_eq!(lines[11], "... and 2 more failures (see log)");
     }
@@ -424,7 +435,7 @@ mod tests {
     fn all_blocks_without_the_more_line_when_they_fit() {
         let blocks: Vec<Vec<String>> = (0..2).map(|i| vec![format!("T.t{i}")]).collect();
         assert_eq!(
-            fit("FAIL".into(), &blocks, "failures", "log".into()),
+            fit(vec!["FAIL".into()], &blocks, "failures", "log".into()),
             ["FAIL", "T.t0", "T.t1", "log"]
         );
     }

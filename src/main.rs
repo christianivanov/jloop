@@ -1,4 +1,7 @@
+mod classfile;
 mod compile;
+mod fallback;
+mod graph;
 mod init;
 mod jdk;
 mod maven;
@@ -6,6 +9,7 @@ mod report;
 mod run;
 mod state;
 mod test;
+mod why;
 
 use std::process::ExitCode;
 
@@ -70,9 +74,7 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Command::Init => init::run(&root),
         Command::Test { all } => test::run(&root, all),
-        Command::Why { .. } => Err(anyhow::anyhow!(
-            "`{NAME} why` is not implemented yet: test selection arrives in phase 2"
-        )),
+        Command::Why { test } => why::run(&root, &test),
         Command::Clean => state::clean(&root),
     };
     match result {
